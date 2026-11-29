@@ -1,0 +1,14 @@
+cdiVersion: 0.6.0
+kind: cix.com/npu
+devices:
+  - name: all
+    containerEdits:
+      deviceNodes:
+        - path: /dev/aipu
+containerEdits:
+  env:
+    - LD_LIBRARY_PATH=/usr/share/cix/lib
+  mounts:
+    - hostPath: /usr/share/cix
+      containerPath: /usr/share/cix
+      options: [ro, rbind]

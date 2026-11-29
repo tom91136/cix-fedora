@@ -1,0 +1,41 @@
+Subject: drm/cix/dptx: drop HDCP validation
+
+Its sources carry no licence grant and the patch set filters them out.
+---
+--- a/drivers/gpu/drm/cix/dptx/hdcp/cix_hdcp_ioctl.c
++++ b/drivers/gpu/drm/cix/dptx/hdcp/cix_hdcp_ioctl.c
+@@ -12,9 +12,6 @@
+ #include "cix_hdcp.h"
+ #include "cix_hdcp_ioctl_cmd.h"
+ #include "hdcp2_tx_tmr.h"
+-#include "hdcp2_tx_state.h"
+-#include "hdcp2_key_drvn_tx.h"
+-#include "dptx_aux_reg.h"
+ #include "cix_hdcp_ioctl.h"
+ 
+ #define TR_DPTX_AUX_CMD_READ 0x0900ul
+--- a/drivers/gpu/drm/cix/dptx/Kconfig
++++ b/drivers/gpu/drm/cix/dptx/Kconfig
+@@ -14,11 +14,6 @@
+ 	  Choose this option if you are using an SoC with a Trilinear Technologies
+ 	  DisplayPort subsystem.
+ 
+-config TRILIN_DP_HDCP_VALIDATION
+-	tristate "HDCP Validation for Trilinear DisplayPort on CiX platforms"
+-	help
+-	  Choose this if you want to validate DP HDCP on CiX Socs during presilicon
+-
+ config DRM_TRILIN_CADENCE_PHY
+ 	tristate "Trilinear DisplayPort Controller with Cadence PHY"
+ 	depends on DRM_TRILIN_DPSUB
+--- a/drivers/gpu/drm/cix/dptx/Makefile
++++ b/drivers/gpu/drm/cix/dptx/Makefile
+@@ -1,8 +1,5 @@
+ trilin-dpsub-y := trilin_dptx_cix.o trilin_dptx.o trilin_host_tmr.o dptx_infoframe.o trilin_dptx_audio.o trilin_drm.o trilin_drm_mst.o
+ trilin-dpsub-y += trilin_edp_phy.o trilin_usbdp_phy.o
+-trilin-dpsub-$(CONFIG_TRILIN_DP_HDCP_VALIDATION) += hdcp/hdcp2_hw_tx.o
+-trilin-dpsub-$(CONFIG_TRILIN_DP_HDCP_VALIDATION) += hdcp/hdcp2_key_drvn_tx.o
+-trilin-dpsub-$(CONFIG_TRILIN_DP_HDCP_VALIDATION) += hdcp/hdcp2_tx_state.o
+ trilin-dpsub-y += hdcp/hdcp2_tx_tmr.o
+ trilin-dpsub-y += hdcp/cix_hdcp_ioctl.o
+ trilin-dpsub-y += hdcp/cix_hdcp.o

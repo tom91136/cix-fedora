@@ -1,0 +1,323 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      fedora: ${{ steps.releases.outputs.fedora }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: releases
+        run: |
+          fedora=$(make -s releases | jq -Rc 'split(" ") | map(tonumber)')
+          echo "fedora=$fedora" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ${{ fromJSON(needs.config.outputs.fedora) }}
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}-x86_64
+      options: --security-opt seccomp=unconfined
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            make nodejs git-core tar rpm-build createrepo_c curl dnf5-plugins systemd-rpm-macros \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - uses: actions/checkout@v7
+
+      - name: Install kernel build dependencies
+        run: |
+          spec=build/work/kernel/rpmbuild/SPECS/kernel.spec
+          make "$spec"
+          dnf -y builddep "$spec"
+
+      - name: Build RPMs
+        run: make
+
+      - name: Assemble dnf repository
+        run: |
+          mkdir -p build/repo
+          cp build/rpms/*.rpm build/srpms/*.rpm build/repo/
+          createrepo_c build/repo
+          cd build/repo
+          sha256sum ./*.rpm repodata/* > SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: repo-fedora-${{ matrix.fedora }}
+          path: build/repo
+          if-no-files-found: error
+
+  test:
+    needs: [config, build]
+    if: ${{ !cancelled() && needs.config.result == 'success' }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ${{ fromJSON(needs.config.outputs.fedora) }}
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}-aarch64
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            nodejs git-core tar make gawk kmod binutils gcc gcc-c++ glibc-devel busybox cpio \
+            qemu-system-aarch64-core edk2-aarch64
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: repo-fedora-${{ matrix.fedora }}
+          path: repo
+
+      - name: Install the packages
+        run: |
+          (cd repo && sha256sum -c --quiet SHA256SUMS)
+          printf '[ci]\nname=ci\nbaseurl=file://%s\ngpgcheck=0\n' "$PWD/repo" > /etc/yum.repos.d/ci.repo
+          # no initramfs to maintain in a container
+          mkdir -p /etc/kernel/install.d /etc/dkms/framework.conf.d
+          ln -sf /dev/null /etc/kernel/install.d/50-dracut.install
+          echo 'post_transaction=""' > /etc/dkms/framework.conf.d/ci.conf
+          kver=$(rpm -qp --qf '%{VERSION}-%{RELEASE}.%{ARCH}' repo/kernel-devel-[0-9]*.rpm)
+          echo "kver=$kver" >> "$GITHUB_ENV"
+          nvr=${kver%.*}
+          dnf -y install --setopt=install_weak_deps=False \
+            "kernel-core-$nvr" "kernel-modules-$nvr" "kernel-devel-matched-$nvr"
+          dnf -y install --setopt=install_weak_deps=False cix-npu-dkms cix-nonfree-installer
+
+      - name: Run the non-free installer
+        run: |
+          if cix-nonfree-install </dev/null; then echo "installer ran without acceptance"; exit 1; fi
+          cix-nonfree-install --accept-cix-agreement
+          rpm -V cix-npu-umd cix-vpu-firmware cix-vpu-dkms
+          for f in /usr/share/cix/lib/{libnoe,libaipudrv}.so /etc/cdi/cix-npu.yaml; do
+            [ -s "$f" ] || { echo "missing $f"; exit 1; }
+          done
+          ldconfig -p | grep -F /usr/share/cix/lib/libnoe.so
+          rpm -ql cix-vpu-firmware | grep '\.fwb$'
+
+      - name: Compile the DKMS modules
+        run: |
+          dkms autoinstall -k "$kver"
+          for m in aipu amvx; do
+            path=$(modinfo -k "$kver" -n "$m")
+            [[ $path == */extra/* ]] || { echo "$m resolves to $path"; exit 1; }
+            modinfo -k "$kver" -F vermagic "$m" | grep "^$kver "
+          done
+
+      - name: Check the kernel reserves the HDA DMA pool and the module tests it against System RAM
+        run: |
+          grep -w cix_rsvl_reserve "/usr/lib/modules/$kver/System.map"
+          xz -dc "$(modinfo -k "$kver" -n snd-hda-cix-ipbloq)" > /tmp/hda.ko
+          nm -u /tmp/hda.ko | grep -w region_intersects
+
+      - name: Check the repository holds no proprietary or VPU driver file
+        run: |
+          downloads=$(awk '$1 == "fetch" && NF == 4 { print $3 }' /usr/bin/cix-nonfree-install)
+          [ "$(wc -l <<<"$downloads")" -eq 3 ]
+          if rpm -qp --qf '[%{=NAME}\t%{FILENAMES}\n]' repo/*.rpm | grep -E '^cix-vpu|cix-vpu-driver|amvx'; then
+            echo "VPU files in the repository"; exit 1
+          fi
+          withheld=$({
+            rpm -q --qf '[%{FILEDIGESTS}\t%{FILENAMES}\n]' cix-npu-umd cix-vpu-firmware cix-vpu-dkms |
+              awk -F'\t' '$1 != "" && $2 !~ "^/etc/" { print $1 }'
+            echo "$downloads"
+          } | sort -u)
+          published=$({
+            rpm -qp --qf '[%{FILEDIGESTS}\n]' repo/*.rpm
+            find repo -type f -exec sha256sum {} + | cut -d' ' -f1
+          } | sed '/^$/d' | sort -u)
+          leaked=$(comm -12 <(echo "$withheld") <(echo "$published"))
+          [ -z "$leaked" ] || { echo "proprietary or VPU driver content in the repository: $leaked"; exit 1; }
+          echo "none of $(wc -l <<<"$withheld") withheld digests among $(wc -l <<<"$published") published ones"
+
+      - name: Remove the proprietary packages
+        run: |
+          files=$(rpm -ql cix-npu-umd cix-vpu-firmware)
+          dnf -y remove cix-npu-umd cix-vpu-firmware
+          for p in cix-npu-umd cix-vpu-firmware; do
+            if rpm -q "$p"; then echo "$p is still installed"; exit 1; fi
+          done
+          for f in $files; do
+            [ ! -e "$f" ] || { echo "left behind: $f"; exit 1; }
+          done
+
+      - name: Boot under QEMU
+        timeout-minutes: 60
+        run: |
+          dir=/usr/lib/modules/$kver
+          grep -qx CONFIG_PAGE_POISONING=y "$dir/config"
+          # new CIX modules and drivers with a CIX hardware ID
+          mods=$(awk 'tolower($0) ~ /cix|sky1/ { m = $NF; sub(/.*\//, "", m); sub(/\.ko.*/, "", m); gsub(/-/, "_", m); print m }' \
+            "$dir"/modules.{alias,order} | sort -u)
+          mods=$(echo $mods aipu)
+          files=$(for m in $mods; do modprobe -S "$kver" --show-depends "$m"; done | awk '$1 == "insmod" { print $2 }' | sort -u)
+
+          root=$(mktemp -d)
+          mkdir -p "$root"/{usr/bin,usr/lib,usr/lib64,bbin,dev,proc,sys,tmp}
+          ln -s usr/bin "$root/bin"
+          ln -s usr/lib "$root/lib"
+          ln -s usr/lib64 "$root/lib64"
+          cp -L --parents $files "$dir"/modules.* $(ldd /usr/bin/kmod | grep -o '/[^ )]*') "$root"
+          cp -L /usr/bin/kmod "$(command -v busybox)" "$root/usr/bin/"
+          ln -s kmod "$root/usr/bin/modprobe"
+          echo "$mods" > "$root/modules"
+          cat > "$root/init" <<'INIT'
+          #!/bin/busybox sh
+          /bin/busybox --install -s /bbin
+          export PATH=/usr/bin:/bbin
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          mount -t devtmpfs dev /dev
+          mount -t tmpfs -o size=100% tmp /tmp
+          result=passed
+          for m in $(cat /modules); do
+            modprobe $m || { echo "cix-test: cannot load $m"; result=failed; }
+          done
+          cat /proc/modules
+          for round in 1 2 3; do
+            mib=$(awk '/^MemAvailable:/ { print int($2 * 9 / 10240) }' /proc/meminfo)
+            echo "cix-test: round $round, $mib MiB"
+            dd if=/dev/zero of=/tmp/churn bs=1M count=$mib || result=failed
+            rm /tmp/churn
+          done
+          echo "cix-test: $result"
+          poweroff -f
+          INIT
+          chmod +x "$root/init"
+          (cd "$root" && find . | cpio -o -H newc --quiet) > /tmp/initrd
+
+          # CIX drivers make SMC calls, which fault on a virt machine that starts below EL2
+          timeout 45m qemu-system-aarch64 -M virt,gic-version=3,virtualization=on -cpu neoverse-n1 -smp 4 -m 2G \
+            -display none -monitor none -serial stdio -nic none -no-reboot \
+            -bios /usr/share/edk2/aarch64/QEMU_EFI.silent.fd -kernel "$dir/vmlinuz" -initrd /tmp/initrd \
+            -append 'console=ttyAMA0 acpi=force page_poison=1 panic=-1' </dev/null | tee /tmp/console.log
+          if grep -aE 'Oops|\<BUG:|WARNING:|memory corruption|Kernel panic' /tmp/console.log; then
+            echo "the kernel reported the problems above"; exit 1
+          fi
+          grep -a 'ACPI: Interpreter enabled' /tmp/console.log
+          grep -a '^cix-test: passed' /tmp/console.log
+
+      - name: Compile the board suite
+        run: make build/board
+
+  publish:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pages: read
+    container:
+      image: registry.fedoraproject.org/fedora:latest
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install --setopt=install_weak_deps=False nodejs tar gzip createrepo_c rpm-sign gnupg2 gawk gh
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: repo-fedora-*
+          path: repos
+
+      - uses: actions/configure-pages@v6
+        id: pages
+
+      - name: Sign the packages
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+        run: |
+          [ -n "$RPM_SIGNING_KEY" ] || { echo "the RPM_SIGNING_KEY secret is not set"; exit 1; }
+          gpg --batch --import <<<"$RPM_SIGNING_KEY"
+          key=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          echo "key=$key" >> "$GITHUB_ENV"
+          rpmsign --define "_gpg_name $key" --addsign repos/*/*.rpm
+
+      - name: Assemble the repository site
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/
+        run: |
+          mkdir site
+          gpg --armor --export "$key" > site/RPM-GPG-KEY
+          for dir in repos/repo-fedora-*; do
+            out=site/${dir#repos/repo-}
+            mkdir "$out"
+            createrepo_c --baseurl "$RELEASE_URL" --outputdir "$out" "$dir"
+            gpg --batch --local-user "$key" --detach-sign --armor "$out/repodata/repomd.xml"
+          done
+          name=${GITHUB_REPOSITORY#*/}
+          cat > "site/$name.repo" <<REPO
+          [$name]
+          name=$name
+          baseurl=$PAGES_URL/fedora-\$releasever/
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=$PAGES_URL/RPM-GPG-KEY
+          priority=10
+          REPO
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          name=${GITHUB_REPOSITORY#*/}
+          cat > notes.md <<NOTES
+          Install from the dnf repository, not from the RPMs below, so that \`dnf\` checks signatures and upgrades:
+
+          \`\`\`bash
+          sudo dnf config-manager addrepo --from-repofile=$PAGES_URL/$name.repo
+          sudo dnf install 'kernel-core-*.cix*' 'kernel-modules-*.cix*' 'kernel-devel-matched-*.cix*' \\
+              cix-npu-dkms cix-nonfree-installer
+          sudo cix-nonfree-install
+          sudo reboot
+          \`\`\`
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file notes.md \
+            --generate-notes repos/*/*.rpm
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deploy

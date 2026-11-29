@@ -1,0 +1,2 @@
+SUBSYSTEM=="dma_heap", GROUP="render", MODE="0660"
+KERNEL=="aipu", GROUP="render", MODE="0660"

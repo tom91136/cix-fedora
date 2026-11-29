@@ -1,0 +1,15 @@
+Subject: drm/panel: declare struct fwnode_handle
+
+fwnode_drm_find_panel() takes a struct fwnode_handle pointer, so the
+header needs the type declared for users that do not include fwnode.h.
+
+--- a/include/drm/drm_panel.h	2026-11-14 19:13:05.588710087 +0000
++++ b/include/drm/drm_panel.h	2026-11-14 19:13:05.589377905 +0000
+@@ -36,6 +36,7 @@
+ struct drm_connector;
+ struct drm_panel_follower;
+ struct drm_panel;
++struct fwnode_handle;
+ struct display_timing;
+ 
+ enum drm_panel_orientation;

@@ -1,0 +1,375 @@
+Subject: arm64: cix: reserve the RSVL no-map regions before the linear map
+
+The DSDT device CIXA1019 lists DMA regions as "no-map" in its RSVL
+package. Firmware before CIX 2026Q2 still reports them as usable
+System RAM, so Linux hands the pages out while drivers use them for
+DMA.
+
+The AML interpreter only runs after the page allocator owns all memory.
+Decode the static RSVL package from the DSDT and SSDTs between the
+memblock setup and paging_init(), and mark each "no-map" region nomap,
+as a device tree reserved-memory node would. The ranges then stay out
+of the linear map and the page allocator, and drivers can map them
+write-combined.
+
+A region that something already uses stays System RAM. cix-ipbloq then
+skips its pool.
+---
+ arch/arm64/include/asm/acpi.h |   7 ++
+ arch/arm64/kernel/Makefile    |   3 +
+ arch/arm64/kernel/acpi.c      |  23 ++--
+ arch/arm64/kernel/cix_rsvl.c  | 250 ++++++++++++++++++++++++++++++++++++++++++
+ arch/arm64/kernel/setup.c     |   3 +
+ 5 files changed, 277 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/include/asm/acpi.h b/arch/arm64/include/asm/acpi.h
+index 8a54ca6ba..61b6c3e71 100644
+--- a/arch/arm64/include/asm/acpi.h
++++ b/arch/arm64/include/asm/acpi.h
+@@ -118,12 +118,19 @@ int get_cpu_for_acpi_id(u32 uid);
+ 
+ static inline void arch_fix_phys_package_id(int num, u32 slot) { }
+ void __init acpi_init_cpus(void);
++bool __init acpi_arch_preferred(void);
+ int apei_claim_sea(struct pt_regs *regs);
+ #else
+ static inline void acpi_init_cpus(void) { }
+ static inline int apei_claim_sea(struct pt_regs *regs) { return -ENOENT; }
+ #endif /* CONFIG_ACPI */
+ 
++#if defined(CONFIG_ACPI) && defined(CONFIG_ARCH_CIX)
++void __init cix_rsvl_reserve(void);
++#else
++static inline void cix_rsvl_reserve(void) { }
++#endif
++
+ #ifdef CONFIG_ARM64_ACPI_PARKING_PROTOCOL
+ bool acpi_parking_protocol_valid(int cpu);
+ void __init
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 11f47fa97..91be6e22d 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -40,6 +40,9 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
+ 			   rsi.o jump_label.o
+ 
+ obj-${CONFIG_ARCH_CIX}			+= cix_dmi.o
++ifdef CONFIG_ACPI
++obj-$(CONFIG_ARCH_CIX)			+= cix_rsvl.o
++endif
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+ obj-$(CONFIG_COMPAT)			+= sigreturn32.o
+diff --git a/arch/arm64/kernel/acpi.c b/arch/arm64/kernel/acpi.c
+index 681aa2bbc..156504ffe 100644
+--- a/arch/arm64/kernel/acpi.c
++++ b/arch/arm64/kernel/acpi.c
+@@ -177,6 +177,19 @@ static int __init acpi_fadt_sanity_check(void)
+ 	return ret;
+ }
+ 
++/*
++ * Enable ACPI instead of device tree unless
++ * - ACPI has been disabled explicitly (acpi=off), or
++ * - the device tree is not empty (it has more than just a /chosen node,
++ *   and a /hypervisor node when running on Xen)
++ *   and ACPI has not been [force] enabled (acpi=on|force)
++ */
++bool __init acpi_arch_preferred(void)
++{
++	return !param_acpi_off &&
++	       (param_acpi_on || param_acpi_force || dt_is_stub());
++}
++
+ /*
+  * acpi_boot_table_init() called from setup_arch(), always.
+  *	1. find RSDP and get its address, and then find XSDT
+@@ -197,15 +210,7 @@ static int __init acpi_fadt_sanity_check(void)
+  */
+ void __init acpi_boot_table_init(void)
+ {
+-	/*
+-	 * Enable ACPI instead of device tree unless
+-	 * - ACPI has been disabled explicitly (acpi=off), or
+-	 * - the device tree is not empty (it has more than just a /chosen node,
+-	 *   and a /hypervisor node when running on Xen)
+-	 *   and ACPI has not been [force] enabled (acpi=on|force)
+-	 */
+-	if (param_acpi_off ||
+-	    (!param_acpi_on && !param_acpi_force && !dt_is_stub()))
++	if (!acpi_arch_preferred())
+ 		goto done;
+ 
+ 	/*
+diff --git a/arch/arm64/kernel/cix_rsvl.c b/arch/arm64/kernel/cix_rsvl.c
+new file mode 100644
+index 000000000..bd79c1343
+--- /dev/null
++++ b/arch/arm64/kernel/cix_rsvl.c
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#define pr_fmt(fmt) "cix-rsvl: " fmt
++
++#include <linux/acpi.h>
++#include <linux/efi.h>
++#include <linux/memblock.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include <asm/acpi.h>
++#include <asm/early_ioremap.h>
++
++#define AML_NAME_RSVL		"\x08" "RSVL"
++#define AML_STRING_NO_MAP	"\x0d" "no-map"
++#define AML_BYTE		0x0a
++#define AML_WORD		0x0b
++#define AML_DWORD		0x0c
++#define AML_QWORD		0x0e
++#define AML_PACKAGE		0x12
++
++static bool __init aml_package(const u8 **aml, const u8 *end, const u8 **pkg_end,
++			       u8 *count)
++{
++	const u8 *p = *aml;
++	unsigned int extra, i;
++	u32 len;
++
++	if (end - p < 2 || *p++ != AML_PACKAGE)
++		return false;
++
++	extra = *p >> 6;
++	if (end - p < extra + 2)
++		return false;
++
++	len = *p & (extra ? 0x0f : 0x3f);
++	for (i = 1; i <= extra; i++)
++		len |= p[i] << (8 * i - 4);
++
++	if (len < extra + 2 || len > end - p)
++		return false;
++
++	*pkg_end = p + len;
++	*count = p[extra + 1];
++	*aml = p + extra + 2;
++	return true;
++}
++
++static bool __init aml_integer(const u8 **aml, const u8 *end, u64 *value)
++{
++	const u8 *p = *aml;
++	unsigned int width, i;
++
++	if (p >= end)
++		return false;
++
++	switch (*p++) {
++	case AML_BYTE:
++		width = 1;
++		break;
++	case AML_WORD:
++		width = 2;
++		break;
++	case AML_DWORD:
++		width = 4;
++		break;
++	case AML_QWORD:
++		width = 8;
++		break;
++	default:
++		return false;
++	}
++
++	if (end - p < width)
++		return false;
++
++	for (i = 0, *value = 0; i < width; i++)
++		*value |= (u64)p[i] << (8 * i);
++
++	*aml = p + width;
++	return true;
++}
++
++static void __init rsvl_reserve(u64 base, u64 size)
++{
++	u64 last = base + size - 1;
++
++	if (!size || !PAGE_ALIGNED(base | size) || last < base) {
++		pr_warn("ignoring region %#llx+%#llx\n", base, size);
++		return;
++	}
++
++	/* newer firmware keeps the range out of the memory map itself */
++	if (!memblock_overlaps_region(&memblock.memory, base, size) ||
++	    (memblock_is_region_memory(base, size) && !memblock_is_map_memory(base)))
++		return;
++
++	if (!memblock_is_region_memory(base, size) ||
++	    memblock_is_region_reserved(base, size) ||
++	    memblock_mark_nomap(base, size)) {
++		pr_warn("cannot reserve %#llx-%#llx, partly in use or not RAM\n",
++			base, last);
++		return;
++	}
++
++	pr_info("reserved %#llx-%#llx\n", base, last);
++}
++
++static void __init rsvl_scan_aml(const u8 *aml, const u8 *end)
++{
++	const u8 *p, *entry, *field, *list_end, *entry_end;
++	u8 entries, fields;
++	u64 base, size;
++
++	for (p = aml; end - p > strlen(AML_NAME_RSVL); p++) {
++		if (memcmp(p, AML_NAME_RSVL, strlen(AML_NAME_RSVL)))
++			continue;
++
++		entry = p + strlen(AML_NAME_RSVL);
++		if (!aml_package(&entry, end, &list_end, &entries))
++			continue;
++
++		/* Package { base, size, flags, consumer } */
++		for (; entries; entries--, entry = entry_end) {
++			field = entry;
++			if (!aml_package(&field, list_end, &entry_end, &fields))
++				break;
++
++			if (fields >= 3 &&
++			    aml_integer(&field, entry_end, &base) &&
++			    aml_integer(&field, entry_end, &size) &&
++			    entry_end - field >= sizeof(AML_STRING_NO_MAP) &&
++			    !memcmp(field, AML_STRING_NO_MAP, sizeof(AML_STRING_NO_MAP)))
++				rsvl_reserve(base, size);
++		}
++	}
++}
++
++static bool __init rsvl_has_device(const u8 *aml, const u8 *end)
++{
++	static const char hid[] __initconst = "CIXA1019";
++
++	for (; end - aml >= sizeof(hid); aml++)
++		if (!memcmp(aml, hid, sizeof(hid)))
++			return true;
++
++	return false;
++}
++
++static void *__init rsvl_map_table(u64 phys, u32 *length)
++{
++	struct acpi_table_header *header;
++
++	header = early_memremap(phys, sizeof(*header));
++	if (!header)
++		return NULL;
++	*length = header->length;
++	early_memunmap(header, sizeof(*header));
++
++	if (*length < sizeof(*header))
++		return NULL;
++
++	if (offset_in_page(phys) + (u64)*length > SZ_256K) {
++		pr_warn("table at %#llx is too large to scan\n", phys);
++		return NULL;
++	}
++
++	return early_memremap(phys, *length);
++}
++
++static void __init rsvl_scan_definition_block(u64 phys)
++{
++	const u8 *table, *aml, *end;
++	u32 length;
++
++	table = rsvl_map_table(phys, &length);
++	if (!table)
++		return;
++
++	aml = table + sizeof(struct acpi_table_header);
++	end = table + length;
++	if (rsvl_has_device(aml, end))
++		rsvl_scan_aml(aml, end);
++
++	early_memunmap((void *)table, length);
++}
++
++static void __init rsvl_scan_table(u64 phys)
++{
++	struct acpi_table_fadt *fadt;
++	bool is_ssdt;
++	u64 dsdt = 0;
++	u32 length;
++
++	fadt = rsvl_map_table(phys, &length);
++	if (!fadt)
++		return;
++
++	is_ssdt = ACPI_COMPARE_NAMESEG(fadt->header.signature, ACPI_SIG_SSDT);
++	if (ACPI_COMPARE_NAMESEG(fadt->header.signature, ACPI_SIG_FADT)) {
++		if (length >= offsetofend(struct acpi_table_fadt, Xdsdt))
++			dsdt = fadt->Xdsdt;
++		if (!dsdt && length >= offsetofend(struct acpi_table_fadt, dsdt))
++			dsdt = fadt->dsdt;
++	}
++	early_memunmap(fadt, length);
++
++	if (is_ssdt)
++		rsvl_scan_definition_block(phys);
++	if (dsdt)
++		rsvl_scan_definition_block(dsdt);
++}
++
++/*
++ * The CIXA1019 device lists DMA regions as "no-map" in its RSVL package, but
++ * the UEFI memory map may report them as usable RAM. The page allocator takes
++ * over long before the AML interpreter can run, so decode the static package
++ * from the raw tables.
++ */
++void __init cix_rsvl_reserve(void)
++{
++	struct acpi_table_rsdp *rsdp;
++	const u8 *xsdt;
++	u64 phys = 0;
++	u32 length, i;
++
++	if (!acpi_arch_preferred() || efi.acpi20 == EFI_INVALID_TABLE_ADDR)
++		return;
++
++	rsdp = early_memremap(efi.acpi20, sizeof(*rsdp));
++	if (!rsdp)
++		return;
++	if (!memcmp(rsdp->signature, ACPI_SIG_RSDP, sizeof(rsdp->signature)) &&
++	    rsdp->revision >= 2)
++		phys = rsdp->xsdt_physical_address;
++	early_memunmap(rsdp, sizeof(*rsdp));
++
++	if (!phys)
++		return;
++
++	xsdt = rsvl_map_table(phys, &length);
++	if (!xsdt)
++		return;
++
++	for (i = sizeof(struct acpi_table_header); i + sizeof(u64) <= length; i += sizeof(u64))
++		rsvl_scan_table(get_unaligned_le64(xsdt + i));
++
++	early_memunmap((void *)xsdt, length);
++}
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index fecb897b1..6ce97dcb7 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -358,6 +358,9 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 
+ 	arm64_memblock_init();
+ 
++	/* before the linear map, so that it leaves the ranges out */
++	cix_rsvl_reserve();
++
+ 	paging_init();
+ 
+ 	acpi_table_upgrade();
+-- 
+2.47.1

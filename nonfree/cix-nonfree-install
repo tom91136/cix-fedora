@@ -1,0 +1,46 @@
+#!/bin/bash
+# usage: cix-nonfree-install [--accept-cix-agreement]
+set -euo pipefail
+share=/usr/share/cix-nonfree-installer
+
+case ${1-} in
+    "" | --accept-cix-agreement) ;;
+    *)
+        echo "usage: cix-nonfree-install [--accept-cix-agreement]" >&2
+        exit 2
+        ;;
+esac
+
+cat <<EOF
+This command downloads the CIX proprietary NPU user-mode libraries, and the CIX VPU
+source with its proprietary firmware and GPL kernel driver. It builds RPMs from them
+on this machine and installs those with dnf.
+
+CIX terms limit the use of the proprietary parts to personal or non-commercial
+purposes. Read the agreement:
+https://developer.cixtech.com/userAgreement
+
+EOF
+
+if [ "${1-}" != --accept-cix-agreement ]; then
+    [ -t 0 ] || { echo "not interactive: pass --accept-cix-agreement to accept the agreement" >&2; exit 1; }
+    read -r -p 'Type "accept" to accept the agreement: ' answer
+    [ "$answer" = accept ] || { echo "agreement not accepted" >&2; exit 1; }
+fi
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+
+work=$(mktemp -d /var/tmp/cix-nonfree.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+fetch() {
+    curl -fsSL --retry 3 --create-dirs -o "$work/SOURCES/$1" "$3"
+    echo "$2  $work/SOURCES/$1" | sha256sum -c
+}
+fetch cix-noe-umd.deb @NOE_SHA256@ @NOE_URL@
+fetch cix-npu-umd.deb @UMD_SHA256@ @UMD_URL@
+fetch vpu.tar.gz @VPU_SHA256@ @VPU_URL@
+cp "$share"/cix-npu.yaml "$work"/SOURCES/
+build() { rpmbuild --define "_topdir $work" --define "pkg_release @PKG_RELEASE@" --define "$1" -bb "$share/$2"; }
+build "umd_version @UMD_VERSION@" cix-npu.spec
+vpu_version=$(bsdtar -xOf "$work"/SOURCES/vpu.tar.gz '*/debian/changelog' | sed -n '1s/.*(\([^-]*\)-.*/\1/p')
+build "vpu_version $vpu_version" cix-vpu-dkms.spec
+dnf -y install "$work"/RPMS/*/*.rpm

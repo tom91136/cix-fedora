@@ -1,0 +1,54 @@
+Subject: ALSA: hda: cix-ipbloq: skip RSVL pool when it overlaps System RAM
+
+The DSDT describes the HDA DMA region (0xd0700000, 7 MiB) in CIXA1019
+RSVL as "no-map". On some systems the UEFI memory map still reports
+that range as usable RAM, so Linux keeps the pages in the buddy
+allocator. dma_declare_coherent_memory() only memremap()s the range
+and tracks it with a private bitmap; it does not reserve the pages.
+HDA DMA into such a pool overwrites free pages, which shows up with
+page_poison=1 as zeroed pages at fixed pfns and transient compiler
+crashes under memory pressure.
+
+Check the region against System RAM before declaring it. On overlap,
+return -ENODEV so probe() uses normal dma_alloc_coherent(), which owns
+its pages and applies the dma_range_map installed in probe(). Regions
+actually reserved by firmware keep using the coherent pool. DT reserved
+memory is unaffected.
+---
+ sound/hda/controllers/cix-ipbloq.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/sound/hda/controllers/cix-ipbloq.c b/sound/hda/controllers/cix-ipbloq.c
+--- a/sound/hda/controllers/cix-ipbloq.c
++++ b/sound/hda/controllers/cix-ipbloq.c
+@@ -9,7 +9,9 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/ioport.h>
+ #include <linux/kernel.h>
++#include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -332,6 +334,18 @@ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ 				 (u64)base, (u64)size);
+ 			break;
+ 		}
++		/*
++		 * A "no-map" RSVL region can still be System RAM to Linux.
++		 * dma_declare_coherent_memory() would not reserve those pages.
++		 */
++		if (region_intersects(base, size, IORESOURCE_SYSTEM_RAM,
++				      IORES_DESC_NONE) != REGION_DISJOINT) {
++			dev_warn(dev, "RSVL: ignoring DMA region 0x%llx+0x%llx: overlaps System RAM\n",
++				 (u64)base, (u64)size);
++			ret = -ENODEV;
++			break;
++		}
++
+ 		bus_addr = base - CIX_HDA_DMA_CPU_START + CIX_HDA_DMA_DEV_START;
+ 
+ 		ret = dma_declare_coherent_memory(dev, base, bus_addr, size);
+-- 
+2.47.1
