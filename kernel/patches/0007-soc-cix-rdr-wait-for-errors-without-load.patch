@@ -1,0 +1,48 @@
+Subject: soc: cix: rdr: wait for blackbox errors without adding to load
+
+bbox_main waits for errors with down_timeout(), which sleeps in
+TASK_UNINTERRUPTIBLE. The thread re-arms the wait every 5 seconds for
+the life of the system, so it always counts towards the load average
+and an otherwise idle board never reports a load below 1. Wait on a
+completion in TASK_INTERRUPTIBLE instead; kernel threads take no
+signals, and complete() keeps the counting and IRQ-safe behaviour of
+up().
+---
+--- a/drivers/soc/cix/cix_dst/blackbox/rdr_core.c
++++ b/drivers/soc/cix/cix_dst/blackbox/rdr_core.c
+@@ -34,7 +34,7 @@
+ 	atomic_t running;
+ };
+ 
+-static struct semaphore rdr_sem;
++static DECLARE_COMPLETION(rdr_done);
+ static LIST_HEAD(g_rdr_syserr_list);
+ static DEFINE_SPINLOCK(g_rdr_syserr_list_lock);
+ static struct wakeup_source *blackbox_wl;
+@@ -246,7 +246,7 @@
+ 	}
+ 
+ 	if (rdr_register_syserr(modid, arg1, arg2))
+-		up(&rdr_sem);
++		complete(&rdr_done);
+ 	BB_PR_END();
+ }
+ EXPORT_SYMBOL(rdr_system_error);
+@@ -395,7 +395,7 @@
+ 	BB_PR_START();
+ 
+ 	while (!kthread_should_stop()) {
+-		if (down_timeout(&rdr_sem, jiffies_time)) {
++		if (wait_for_completion_interruptible_timeout(&rdr_done, jiffies_time) <= 0) {
+ 			if (rdr_syserr_list_empty())
+ 				continue;
+ 		}
+@@ -430,8 +430,6 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	sema_init(&rdr_sem, 0);
+-
+ 	init_done = true;
+ 	return 0;
+ }
